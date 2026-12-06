@@ -1152,7 +1152,8 @@ def render_table_header(stdscr: curses.window, y: int, width: int, label: str) -
     stdscr.addnstr(
         y,
         0,
-        f"{'#':>2} {'Score':>7} {'Call':<12} {'Grid':<6} {'km':>6} "
+        # Two blank columns over the rows' wanted (!) and worked (*) marks.
+        f"{'#':>2}{'':2} {'Score':>7} {'Call':<12} {'Grid':<6} {'km':>6} "
         f"{'SNR':>4} {'DT':>5} {'Hz':>5} {'Heard':>5} {'Age':>5}  Message",
         width - 1,
         curses.A_UNDERLINE,

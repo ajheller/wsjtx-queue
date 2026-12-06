@@ -560,5 +560,38 @@ class QueueCoreTests(unittest.TestCase):
         self.assertTrue(reader.bool())
 
 
+class FakeScreen:
+    def __init__(self):
+        self.lines = {}
+
+    def addnstr(self, y, x, text, n, attr=0):
+        self.lines[y] = text[:n]
+
+
+class TableAlignmentTest(unittest.TestCase):
+    def test_header_columns_line_up_with_station_rows(self):
+        screen = FakeScreen()
+        wsjtx_queue.render_table_header(screen, 0, 200, "Callers")
+        caller = wsjtx_queue.Caller(
+            call="W6UQ",
+            first_seen=100.0,
+            last_seen=100.0,
+            snr=-3,
+            dt_seconds=0.2,
+            audio_hz=2675,
+            message="AK6IM W6UQ CM87",
+            grid="CM87",
+            distance_km=12.0,
+        )
+        wsjtx_queue.render_station_row(screen, 2, 200, 1, 5.7, caller, 128.0, worked=True, wanted=True)
+        header, row = screen.lines[1], screen.lines[2]
+
+        self.assertEqual(header.index("Call"), row.index("W6UQ"))
+        self.assertEqual(header.index("Grid"), row.index("CM87"))
+        self.assertEqual(header.index("Message"), row.index("AK6IM W6UQ CM87"))
+        for title, value in (("Score", "5.7"), ("km", "12"), ("Hz", "2675")):
+            self.assertEqual(header.index(title) + len(title), row.index(value) + len(value), title)
+
+
 if __name__ == "__main__":
     unittest.main()
