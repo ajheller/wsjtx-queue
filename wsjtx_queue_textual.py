@@ -33,6 +33,13 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised by users with
     raise
 
 
+class StationTable(DataTable):
+    def on_click(self, event):
+        row = event.style.meta.get("row", -1)
+        if event.button == 1 and row >= 0 and not event.style.meta.get("out_of_bounds"):
+            self.app.click_station(row, event)
+
+
 class QueueTextualApp(App):
     """Color Textual front-end that reuses the wsjtx-queue core."""
 
@@ -96,6 +103,8 @@ class QueueTextualApp(App):
         ("2", "profile('arrl-digital')", "ARRL Digital"),
         ("3", "profile('field-day')", "Field Day"),
         ("4", "profile('pota')", "POTA"),
+        Binding("shift+enter", "reply", "Reply", priority=True, show=False),
+        Binding("f6", "reply", "Reply (TX)", priority=True, show=False),
         Binding("up", "move_selection(-1)", "Up", priority=True),
         Binding("down", "move_selection(1)", "Down", priority=True),
         Binding("enter", "set_dx", "Set DX", priority=True),
@@ -117,6 +126,8 @@ class QueueTextualApp(App):
         self.bound_port = bound_port
         self.profile = args.profile
         self.view = args.view
+        self.displayed_station = None
+        self.station_rows = []
         self.mixed_selected_kind = ""
         self.mixed_selected_call = ""
         self.mixed_selected_index = 0
@@ -127,7 +138,7 @@ class QueueTextualApp(App):
             yield Static(id="status")
             yield Static(id="summary")
             yield Static(id="tx")
-            yield DataTable(id="table")
+            yield StationTable(id="table")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -155,6 +166,25 @@ class QueueTextualApp(App):
             self.state.move_cq_selection(self.profile, delta)
         elif self.view == "both":
             self.move_mixed_selection(delta)
+        self.refresh_screen()
+
+    def click_station(self, row, event):
+        if row >= len(self.station_rows):
+            return
+        kind, station = self.station_rows[row]
+        if self.view == "both":
+            self.mixed_selected_kind = kind
+            self.mixed_selected_call = station.call
+        elif self.view == "queue":
+            self.state.selected_caller_call = station.call
+        else:
+            self.state.selected_cq_call = station.call
+        if core.station_click(self.state, station, event.screen_x, event.screen_y, event.time):
+            core.send_reply(self.sock, self.state, station)
+        self.refresh_screen()
+
+    def action_reply(self):
+        core.send_reply(self.sock, self.state, self.displayed_station)
         self.refresh_screen()
 
     def action_set_dx(self) -> None:
@@ -198,7 +228,11 @@ class QueueTextualApp(App):
             f"Ignored {self.state.ignored_count}  Queued {len(self.state.callers)}  "
             f"CQs {len(self.state.cqs)}  Worked {len(self.state.worked)}"
         )
-        self.query_one("#tx", Static).update(self.tx_summary())
+        notice = self.state.current_control_message()
+        if notice == self.state.control_baseline:
+            notice = ""
+        prefix = "[bold red]F6 Reply (TX)[/]  " if self.state.allow_tx else ""
+        self.query_one("#tx", Static).update(prefix + (notice or self.tx_summary()))
         self.render_table(now)
 
     def tx_summary(self) -> str:
@@ -230,6 +264,8 @@ class QueueTextualApp(App):
 
     def render_table(self, now: float) -> None:
         table = self.query_one(DataTable)
+        self.station_rows = []
+        self.displayed_station = None
         table.clear(columns=True)
 
         if self.view == "worked":
@@ -345,6 +381,9 @@ class QueueTextualApp(App):
             else:
                 score, station = raw_row  # type: ignore[misc]
                 kind = "Call" if row_kind == "caller" else "CQ"
+            self.station_rows.append((kind, station))
+            if idx - 1 == selected:
+                self.displayed_station = station
             age = now - station.last_seen
             dist = "-" if station.distance_km is None else f"{station.distance_km:.0f}"
             call_style = "bold bright_green"
@@ -420,6 +459,7 @@ def make_state(args: argparse.Namespace) -> core.QueueState:
         call_match=args.call_match,
     )
     state.set_control_enabled(args.control)
+    state.allow_tx = args.allow_tx and args.control and not args.demo
     return state
 
 

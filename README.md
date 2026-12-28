@@ -30,7 +30,32 @@ If the station later sends a final `73` to your callsign, that also removes it
 from the queue even when WSJT-X does not emit another log event.
 
 By default the tool is listen-only. With `--control`, it can send WSJT-X UDP
-`Configure` packets, but it still does not transmit, key PTT, or control CAT.
+`Configure` packets. Adding `--allow-tx` enables manual replies that can cause
+WSJT-X to transmit.
+
+## Reply to a station
+
+For example, start the Textual interface with manual replies enabled:
+
+```bash
+PYTHONPATH= .venv-textual/bin/python wsjtx_queue_textual.py --call W1AW/6 --profile ses --view queue --control --allow-tx
+```
+
+The same flags work with `wsjtx_queue.py`. Enable **Accept UDP requests**
+in WSJT-X and use a direct UDP connection or a hub with control forwarding.
+Keep **Hold Tx Freq** checked for direct callers. Support for replies to
+direct calls varies by WSJT-X version. Test with RF output inhibited first.
+
+- Click a caller or CQ row once to select it. Enter only prepares DX.
+- Double-click the same station or press **F6** to send a UDP Reply for its
+  latest decode. **Shift+Enter** also works when the terminal distinguishes it
+  from Enter (CSI u or xterm modifyOtherKeys in curses).
+- **Reply can enable TX.** Verify the DX call and Enable Tx in WSJT-X.
+  A sent packet confirms only the request. WSJT-X must still find the decode
+  in Band Activity. Use Halt Tx in WSJT-X to stop transmitting.
+
+The TX option is never saved in config. Demo mode cannot send replies.
+Use live traffic only. Replayed packets may still carry the original live flag.
 
 ## Run
 
@@ -515,8 +540,7 @@ Useful options:
 ## Notes
 
 - By default this is receive-only. With `--control`, it can send WSJT-X UDP
-  control packets, but it still does not transmit, click callers, or control
-  CAT/PTT.
+  Configure packets. Manual Reply also requires `--allow-tx`. WSJT-X controls CAT/PTT.
 - Logged QSOs are removed when WSJT-X sends its Logged ADIF or QSO Logged UDP
   notification.
 - Callers age out after `--max-age` seconds, default `180`.
