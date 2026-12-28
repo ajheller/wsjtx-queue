@@ -34,6 +34,7 @@ TYPE_HEARTBEAT = 0
 TYPE_STATUS = 1
 TYPE_DECODE = 2
 TYPE_CLEAR = 3
+TYPE_REPLY = 4
 TYPE_QSO_LOGGED = 5
 TYPE_LOGGED_ADIF = 12
 TYPE_CONFIGURE = 15
@@ -143,6 +144,7 @@ class Decode:
     message: str
     low_confidence: bool = False
     off_air: bool = False
+    original: str = dataclasses.field(default="", compare=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -162,6 +164,8 @@ class Caller:
     grid: str = ""
     distance_km: float | None = None
     heard_count: int = 1
+    decode: Decode | None = None
+    peer: tuple[str, int] | None = None
     activation_boost: float = DEFAULT_ACTIVATION_BOOST
     activation_tags: frozenset[str] = dataclasses.field(
         default_factory=lambda: parse_activation_tags(DEFAULT_ACTIVATION_TAGS)
@@ -180,6 +184,8 @@ class CqStation:
     grid: str = ""
     distance_km: float | None = None
     heard_count: int = 1
+    decode: Decode | None = None
+    peer: tuple[str, int] | None = None
     activation_boost: float = DEFAULT_ACTIVATION_BOOST
     activation_tags: frozenset[str] = dataclasses.field(
         default_factory=lambda: parse_activation_tags(DEFAULT_ACTIVATION_TAGS)
@@ -271,7 +277,8 @@ def parse_packet(data: bytes) -> tuple[int, object | None]:
         dt_seconds=r.f64(),
         audio_hz=r.u32(),
         mode=r.utf8(),
-        message=normalize_message(r.utf8()),
+        message=normalize_message(original := r.utf8()),
+        original=original,
         low_confidence=r.bool() if r.pos < len(data) else False,
         off_air=r.bool() if schema >= 3 and r.pos < len(data) else False,
     )
@@ -578,6 +585,10 @@ class QueueState:
         self.last_packet_name = "none"
         self.last_packet_detail = "waiting for WSJT-X UDP"
         self.client_id = ""
+        self.allow_tx = False
+        self.screen_rows: dict[int, Caller | CqStation] = {}
+        self.last_click = None
+        self.focus_caller = False
         self.last_peer: tuple[str, int] | None = None
         self.status_dx_call = ""
         self.status_dx_grid = ""
@@ -671,6 +682,8 @@ class QueueState:
             existing.dt_seconds = decode.dt_seconds
             existing.audio_hz = decode.audio_hz
             existing.message = decode.message
+            existing.decode = decode
+            existing.peer = self.last_peer
             existing.activation_boost = self.activation_boost
             existing.activation_tags = self.activation_tags
             existing.heard_count += 1
@@ -686,6 +699,8 @@ class QueueState:
                 dt_seconds=decode.dt_seconds,
                 audio_hz=decode.audio_hz,
                 message=decode.message,
+                decode=decode,
+                peer=self.last_peer,
                 grid=grid,
                 distance_km=dist,
                 activation_boost=self.activation_boost,
@@ -708,6 +723,8 @@ class QueueState:
             existing.dt_seconds = decode.dt_seconds
             existing.audio_hz = decode.audio_hz
             existing.message = decode.message
+            existing.decode = decode
+            existing.peer = self.last_peer
             existing.activation_boost = self.activation_boost
             existing.activation_tags = self.activation_tags
             existing.heard_count += 1
@@ -723,6 +740,8 @@ class QueueState:
                 dt_seconds=decode.dt_seconds,
                 audio_hz=decode.audio_hz,
                 message=decode.message,
+                decode=decode,
+                peer=self.last_peer,
                 grid=grid,
                 distance_km=dist,
                 activation_boost=self.activation_boost,
@@ -1243,6 +1262,7 @@ def render(
     host: str,
     port: int,
 ) -> None:
+    state.screen_rows.clear()
     stdscr.erase()
     height, width = stdscr.getmaxyx()
     now = time.time()
@@ -1251,6 +1271,8 @@ def render(
         f"WSJT-X Queue  call={state.my_call} grid={state.my_grid or '-'} "
         f"profile={profile} view={view} complete={state.complete_on} udp={host}:{port} last={status_age}"
     )
+    if state.allow_tx:
+        title = "F6 Reply (TX) | " + title
     stdscr.addnstr(0, 0, title, width - 1, curses.A_BOLD)
     stdscr.addnstr(
         1,
@@ -1304,7 +1326,12 @@ def render(
         for idx, (score, caller) in enumerate(callers, start=1):
             if y >= height - 2:
                 break
-            attr = curses.A_REVERSE | curses.A_BOLD if idx - 1 == selected_caller_index else curses.A_NORMAL
+            attr = (
+                curses.A_REVERSE | curses.A_BOLD
+                if idx - 1 == selected_caller_index and (view != "both" or state.focus_caller)
+                else curses.A_NORMAL
+            )
+            state.screen_rows[y] = caller
             render_station_row(
                 stdscr,
                 y,
@@ -1328,7 +1355,12 @@ def render(
         for idx, (score, cq) in enumerate(cqs, start=1):
             if y >= height - 2:
                 break
-            attr = curses.A_REVERSE | curses.A_BOLD if idx - 1 == selected_cq_index else curses.A_NORMAL
+            attr = (
+                curses.A_REVERSE | curses.A_BOLD
+                if idx - 1 == selected_cq_index and (view != "both" or not state.focus_caller)
+                else curses.A_NORMAL
+            )
+            state.screen_rows[y] = cq
             render_station_row(
                 stdscr, y, width, idx, score, cq, now, state.is_worked(cq.call), state.is_wanted(cq.call), attr
             )
@@ -1381,7 +1413,7 @@ def render(
         footer += f" | error: {state.last_error}"
     control_message = state.current_control_message()
     if control_message:
-        footer += f" | {control_message}"
+        footer = control_message + " | " + footer
     stdscr.addnstr(height - 1, 0, footer, width - 1, curses.A_REVERSE)
     stdscr.refresh()
 
@@ -1409,6 +1441,61 @@ def send_suggested_rx_df(sock: socket.socket, state: QueueState, profile: str, c
     state.set_control_message(
         f"sent Rx DF {tx_hz} Hz to {state.client_id} at {state.last_peer[0]}:{state.last_peer[1]}"
     )
+
+
+def reply_packet(decode: Decode) -> bytes:
+    """WSJT-X Reply (type 4), with the original decode and no keyboard modifiers."""
+    return b"".join(
+        (
+            struct.pack(">III", MAGIC, SCHEMA, TYPE_REPLY),
+            qutf8(decode.client_id),
+            struct.pack(">IidI", decode.time_ms, decode.snr, decode.dt_seconds, decode.audio_hz),
+            qutf8(decode.mode),
+            qutf8(decode.original or decode.message),
+            qbool(decode.low_confidence),
+            b"\x00",
+        )
+    )
+
+
+def send_reply(sock, state: QueueState, station: Caller | CqStation | None) -> None:
+    if not state.allow_tx or sock is None:
+        state.set_control_message("Reply disabled. Use --control --allow-tx in live mode")
+        return
+    if station is None or station.decode is None:
+        state.set_control_message("No selected live decode")
+        return
+    rows = state.callers if isinstance(station, Caller) else state.cqs
+    d = station.decode
+    if (
+        rows.get(station.call) is not station
+        or time.time() - station.last_seen > state.max_age
+        or not d.is_new
+        or d.off_air
+        or d.low_confidence
+        or not station.peer
+        or station.peer != state.last_peer
+        or not d.client_id
+        or d.client_id != state.client_id
+    ):
+        state.set_control_message("Reply blocked. Wait for a fresh decode from the current client")
+        return
+    try:
+        sock.sendto(reply_packet(d), station.peer)
+    except OSError as exc:
+        state.set_control_message(f"Reply failed: {exc}")
+        return
+    state.set_control_message(f"Reply sent for {station.call}. Check Enable Tx in WSJT-X")
+
+
+def station_click(state, station, x, y, timestamp):
+    """Require two clicks on the same station even while rows re-rank."""
+    previous = state.last_click
+    if previous and previous[0] is station and previous[1:3] == (x, y) and 0 <= timestamp - previous[3] <= 0.45:
+        state.last_click = None
+        return True
+    state.last_click = (station, x, y, timestamp)
+    return False
 
 
 def send_selected_dx(
@@ -1458,6 +1545,7 @@ def process_udp_packet(state: QueueState, data: bytes, peer: tuple[str, int]) ->
             state.remove_logged_call(payload.call)
         elif msg_type == TYPE_CLEAR:
             state.callers.clear()
+            state.cqs.clear()
             state.last_packet_detail = "cleared"
     except PacketError as exc:
         state.last_error = str(exc)
@@ -1484,7 +1572,32 @@ def handle_key(
     control_enabled: bool,
 ) -> tuple[str, str, bool]:
     keep_running = True
-    if key in (ord("q"), ord("Q")):
+    if key == getattr(curses, "KEY_MOUSE", -2):
+        try:
+            _, x, y, _, buttons = curses.getmouse()
+        except curses.error:
+            return profile, view, True
+        station = state.screen_rows.get(y)
+        if station and buttons & curses.BUTTON1_PRESSED:
+            state.focus_caller = isinstance(station, Caller)
+            if state.focus_caller:
+                state.selected_caller_call = station.call
+            else:
+                state.selected_cq_call = station.call
+            if station_click(state, station, x, y, time.monotonic()):
+                send_reply(sock, state, station)
+        return profile, view, True
+    state.last_click = None
+    target_view = "queue" if view == "both" and state.focus_caller else view
+    if key == curses.KEY_F6 or key == getattr(curses, "KEY_SENTER", -3):
+        call = state.selected_caller_call if target_view == "queue" else state.selected_cq_call
+        rows = state.callers if target_view == "queue" else state.cqs
+        station = rows.get(call)
+        if station and any(row is station for row in state.screen_rows.values()):
+            send_reply(sock, state, station)
+        else:
+            state.set_control_message("Select a visible station first")
+    elif key in (ord("q"), ord("Q")):
         keep_running = False
     elif key == ord("1"):
         profile = "ses"
@@ -1495,29 +1608,54 @@ def handle_key(
     elif key == ord("4"):
         profile = "pota"
     elif key in (ord("v"), ord("V")):
+        state.screen_rows.clear()
+        state.focus_caller = False
         view = next_view(view)
-    elif key == curses.KEY_UP and view == "queue":
+    elif key == curses.KEY_UP and target_view == "queue":
         state.move_caller_selection(profile, -1)
-    elif key == curses.KEY_DOWN and view == "queue":
+    elif key == curses.KEY_DOWN and target_view == "queue":
         state.move_caller_selection(profile, 1)
-    elif key == curses.KEY_UP and view in {"cqs", "both"}:
+    elif key == curses.KEY_UP and target_view in {"cqs", "both"}:
         state.move_cq_selection(profile, -1)
-    elif key == curses.KEY_DOWN and view in {"cqs", "both"}:
+    elif key == curses.KEY_DOWN and target_view in {"cqs", "both"}:
         state.move_cq_selection(profile, 1)
     elif key in (ord("t"), ord("T")):
         send_suggested_rx_df(sock, state, profile, control_enabled)
     elif key in (curses.KEY_ENTER, 10, 13):
-        send_selected_dx(sock, state, profile, view, control_enabled)
+        send_selected_dx(sock, state, profile, target_view, control_enabled)
     elif key in (ord("c"), ord("C")):
         state.callers.clear()
         state.cqs.clear()
     return profile, view, keep_running
 
 
+def read_key(window):
+    """Recognize Shift+Enter in CSI u and xterm modifyOtherKeys terminals."""
+    key = window.getch()
+    if key != 27:
+        return key
+    window.nodelay(True)
+    sequences = ("[13;2u", "[27;2;13~")
+    suffix = ""
+    while any(seq.startswith(suffix) for seq in sequences):
+        if suffix in sequences:
+            return curses.KEY_F6
+        code = window.getch()
+        if code == -1:
+            break
+        suffix += chr(code)
+    for char in reversed(suffix):
+        curses.ungetch(ord(char))
+    return key
+
+
 def run_curses(stdscr: curses.window, args: argparse.Namespace) -> None:
     curses.curs_set(0)
     stdscr.keypad(True)
     stdscr.nodelay(True)
+    if hasattr(curses, "mousemask"):
+        curses.mousemask(curses.BUTTON1_PRESSED)
+        curses.mouseinterval(0)
     state = QueueState(
         args.call,
         args.grid,
@@ -1536,6 +1674,7 @@ def run_curses(stdscr: curses.window, args: argparse.Namespace) -> None:
         call_match=args.call_match,
     )
     state.set_control_enabled(args.control)
+    state.allow_tx = args.allow_tx and args.control and not args.demo
     ports = [args.port] if args.port is not None else args.ports
     sock, bound_port = udp_socket_from_ports(args.host, ports)
     profile = args.profile
@@ -1545,18 +1684,11 @@ def run_curses(stdscr: curses.window, args: argparse.Namespace) -> None:
     while keep_running:
         process_pending_udp(sock, state, args.max_udp_batch)
 
-        key = stdscr.getch()
-        while key != -1:
-            profile, view, keep_running = handle_key(key, sock, state, profile, view, args.control)
-            if not keep_running:
-                break
-            key = stdscr.getch()
-
-        if not keep_running:
-            break
-
         render(stdscr, state, profile, view, args.host, bound_port)
-        time.sleep(args.refresh)
+        stdscr.timeout(max(1, int(args.refresh * 1000)))
+        key = read_key(stdscr)
+        if key != -1:
+            profile, view, keep_running = handle_key(key, sock, state, profile, view, args.control)
 
 
 def demo_packets(my_call: str) -> Iterable[Decode]:
@@ -1703,11 +1835,16 @@ def build_parser(defaults: dict[str, object]) -> argparse.ArgumentParser:
         help="Maximum UDP packets to process before checking keyboard input",
     )
     parser.add_argument("--demo", action="store_true", help="Print demo rankings and exit")
+    parser.add_argument(
+        "--allow-tx", action="store_true", help="Allow manual UDP Reply (may enable TX), requires --control"
+    )
     parser.set_defaults(**defaults)
     return parser
 
 
 def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.allow_tx and not args.control:
+        parser.error("--allow-tx requires --control")
     if not args.call:
         parser.error("--call is required unless it is set in the config file")
     args.call = args.call.upper()

@@ -79,6 +79,51 @@ class QueueCoreTests(unittest.TestCase):
     def decode(self, message, snr=-10, audio_hz=1000):
         return wsjtx_queue.Decode("WSJT-X", True, 0, snr, 0.2, audio_hz, "FT8", message)
 
+    def test_live_reply_preserves_wire_decode_and_requires_opt_in(self):
+        state = self.state()
+        sock = FakeSocket()
+        peer = ("127.0.0.1", 12345)
+        d = wsjtx_queue.Decode("WSJT-X", True, 123456, -17, -0.25, 1520, "~", "<AK6IM>  K1ABC FN42")
+        wire = encode_decode_for_test(d)
+        wsjtx_queue.process_udp_packet(state, wire, peer)
+        row = state.callers["K1ABC"]
+        wsjtx_queue.send_reply(sock, state, row)
+        self.assertFalse(sock.sent)
+        state.allow_tx = True
+        state.screen_rows[7] = row
+        state.selected_caller_call = row.call
+        wsjtx_queue.handle_key(wsjtx_queue.curses.KEY_F6, sock, state, "ses", "queue", True)
+        expected = wire[:8] + struct.pack(">I", 4) + wire[12:22] + wire[23:-1] + b"\0"
+        self.assertEqual([(expected, peer)], sock.sent)
+        state.last_peer = ("127.0.0.1", 12346)
+        wsjtx_queue.send_reply(sock, state, row)
+        state.last_peer = peer
+        row.last_seen -= state.max_age + 1
+        wsjtx_queue.send_reply(sock, state, row)
+        self.assertEqual(len(sock.sent), 1)
+
+    def test_double_click_requires_same_station_and_live_cq(self):
+        state = self.state()
+        state.allow_tx = True
+        sock = FakeSocket()
+        for call in ("K1ABC", "K2ABC"):
+            packet = encode_decode_for_test(self.decode(f"CQ {call} FN42"))
+            wsjtx_queue.process_udp_packet(state, packet, ("127.0.0.1", 12345))
+        first, second = state.cqs.values()
+        self.assertFalse(wsjtx_queue.station_click(state, first, 2, 7, 1))
+        self.assertFalse(wsjtx_queue.station_click(state, second, 2, 7, 1.1))
+        self.assertTrue(wsjtx_queue.station_click(state, second, 2, 7, 1.3))
+        wsjtx_queue.send_reply(sock, state, second)
+        self.assertEqual(len(sock.sent), 1)
+        state.cqs.clear()
+        wsjtx_queue.send_reply(sock, state, second)
+        self.assertEqual(len(sock.sent), 1)
+
+    def test_shift_enter(self):
+        window = mock.Mock()
+        window.getch.side_effect = map(ord, "\x1b[13;2u")
+        self.assertEqual(wsjtx_queue.read_key(window), wsjtx_queue.curses.KEY_F6)
+
     def test_portable_destination_requires_full_call(self):
         for target in ("W1AW/6", "<W1AW/6>", "W1AW/2NJ", "W1AW/P", "W1AW"):
             with self.subTest(target=target):
