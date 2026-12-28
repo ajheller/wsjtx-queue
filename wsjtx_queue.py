@@ -20,6 +20,7 @@ import math
 import os
 import pathlib
 import re
+from fnmatch import fnmatchcase
 import socket
 import struct
 import sys
@@ -370,7 +371,13 @@ def base_call(call: str) -> str:
     return max(calls or parts, key=len)
 
 
-def candidate_from_decode(my_call: str, decode: Decode) -> tuple[str, str] | None:
+def valid_call_pattern(pattern: str) -> bool:
+    if "*" in pattern or "?" in pattern:
+        return bool(re.fullmatch(r"[A-Z0-9/*?]+", pattern))
+    return bool(CALL_RE.fullmatch(pattern))
+
+
+def candidate_from_decode(my_call: str, decode: Decode, call_match: str = "") -> tuple[str, str] | None:
     """Return caller and grid when the decoded text appears directed at my_call."""
     if decode.low_confidence or decode.off_air:
         return None
@@ -379,11 +386,11 @@ def candidate_from_decode(my_call: str, decode: Decode) -> tuple[str, str] | Non
     if len(tokens) < 2:
         return None
 
-    my = base_call(my_call)
-    first = base_call(tokens[0])
-    second = base_call(tokens[1])
+    pattern = (call_match or my_call).upper()
+    first = normalize_message(tokens[0])
+    second = normalize_message(tokens[1])
 
-    if first != my or not CALL_RE.match(second):
+    if not CALL_RE.fullmatch(first) or not fnmatchcase(first, pattern) or not CALL_RE.fullmatch(second):
         return None
 
     grid = ""
@@ -431,7 +438,7 @@ def load_wanted_calls(path: str) -> set[str]:
             if not line:
                 continue
             call = line.split()[0].upper()
-            if not CALL_RE.match(call):
+            if not valid_call_pattern(call):
                 raise ValueError(f"{path}:{line_number}: invalid callsign {call!r}")
             wanted.add(call)
     return wanted
@@ -541,7 +548,9 @@ class QueueState:
         wanted_boost: float = 0.0,
         activation_boost: float = DEFAULT_ACTIVATION_BOOST,
         activation_tags: frozenset[str] = parse_activation_tags(DEFAULT_ACTIVATION_TAGS),
+        call_match: str = "",
     ) -> None:
+        self.call_match = call_match.upper()
         self.my_call = my_call.upper()
         self.my_grid = my_grid.upper()
         self.max_age = max_age
@@ -635,7 +644,7 @@ class QueueState:
         self.add_recent_decode(decode)
         cq_seen = self.add_cq_decode(decode)
 
-        candidate = candidate_from_decode(self.my_call, decode)
+        candidate = candidate_from_decode(self.my_call, decode, self.call_match)
         if not candidate:
             if not cq_seen:
                 self.ignored_count += 1
@@ -764,7 +773,9 @@ class QueueState:
         if not self.wanted_calls:
             return False
         keys = {call.upper(), base_call(call)}
-        return any(key in self.wanted_calls for key in keys)
+        return any(key in self.wanted_calls for key in keys) or any(
+            fnmatchcase(call.upper(), pattern) for pattern in self.wanted_calls if "*" in pattern or "?" in pattern
+        )
 
     def tx_candidates(
         self,
@@ -1022,6 +1033,7 @@ def load_config_defaults(path: pathlib.Path, explicit: bool = False) -> dict[str
     defaults: dict[str, object] = {"config": str(path)}
     mappings: tuple[tuple[str, str, str, Callable[[str], object]], ...] = (
         ("station", "call", "call", str),
+        ("station", "call_match", "call_match", str),
         ("station", "grid", "grid", str),
         ("udp", "host", "host", str),
         ("udp", "port", "port", parse_udp_port),
@@ -1059,6 +1071,7 @@ def write_config(args: argparse.Namespace, path: pathlib.Path) -> None:
     config = configparser.ConfigParser()
     config["station"] = {
         "call": args.call,
+        "call_match": args.call_match,
         "grid": args.grid,
     }
     config["udp"] = {
@@ -1519,6 +1532,7 @@ def run_curses(stdscr: curses.window, args: argparse.Namespace) -> None:
         args.wanted_boost,
         args.activation_boost,
         args.activation_tags,
+        call_match=args.call_match,
     )
     state.set_control_enabled(args.control)
     ports = [args.port] if args.port is not None else args.ports
@@ -1584,6 +1598,7 @@ def run_demo(args: argparse.Namespace) -> None:
         args.wanted_boost,
         args.activation_boost,
         args.activation_tags,
+        call_match=args.call_match,
     )
     for decode in demo_packets(args.call):
         state.add_decode(decode)
@@ -1609,6 +1624,7 @@ def build_parser(defaults: dict[str, object]) -> argparse.ArgumentParser:
         help="Config file path; default is the platform user config location",
     )
     parser.add_argument("--save-config", action="store_true", help="Write the current settings to --config and exit")
+    parser.add_argument("--call-match", default="", help="Destination pattern (* or ?), defaults to exact --call")
     parser.add_argument("--call", help="Your callsign, e.g. AK6IM or K6C")
     parser.add_argument(
         "--grid",
@@ -1694,6 +1710,11 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
     if not args.call:
         parser.error("--call is required unless it is set in the config file")
     args.call = args.call.upper()
+    if "*" in args.call or "?" in args.call:
+        parser.error("Use --call-match for wildcards and --call for your station callsign")
+    args.call_match = args.call_match.upper()
+    if args.call_match and not valid_call_pattern(args.call_match):
+        parser.error("Invalid --call-match pattern")
     args.grid = args.grid.upper()
     if args.profile not in SCORERS:
         parser.error(f"invalid profile {args.profile!r}; choose from {', '.join(sorted(SCORERS))}")
