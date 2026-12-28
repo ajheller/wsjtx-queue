@@ -79,6 +79,34 @@ class QueueCoreTests(unittest.TestCase):
     def decode(self, message, snr=-10, audio_hz=1000):
         return wsjtx_queue.Decode("WSJT-X", True, 0, snr, 0.2, audio_hz, "FT8", message)
 
+    def test_portable_destination_requires_full_call(self):
+        for target in ("W1AW/6", "<W1AW/6>", "W1AW/2NJ", "W1AW/P", "W1AW"):
+            with self.subTest(target=target):
+                decode = self.decode(f"{target} K1ABC FN42")
+                expected = ("K1ABC", "FN42") if target in ("W1AW/6", "<W1AW/6>") else None
+                self.assertEqual(expected, wsjtx_queue.candidate_from_decode("W1AW/6", decode))
+
+    def test_call_patterns_and_wanted_portables(self):
+        state = self.state()
+        state.my_call = "W1AW/6"
+        state.call_match = "W1AW/?"
+        with tempfile.NamedTemporaryFile(mode="w") as handle:
+            handle.write("*/ak6im\nW1AW/?\n")
+            handle.flush()
+            state.wanted_calls = wsjtx_queue.load_wanted_calls(handle.name)
+        state.add_decode(self.decode("W1AW/2NJ K1ABC FN42"))
+        state.add_decode(self.decode("W1AW/7 VE3/AK6IM FN42"))
+        self.assertEqual(["VE3/AK6IM"], list(state.callers))
+        self.assertTrue(state.is_wanted("VE3/AK6IM"))
+        self.assertFalse(state.is_wanted("AK6IM"))
+        self.assertFalse(state.is_wanted("W1AW/2NJ"))
+        self.assertTrue(state.is_wanted("W1AW/6"))
+        self.assertEqual(state.my_call, "W1AW/6")
+        state.call_match = "W1AW/*"
+        state.add_decode(self.decode("W1AW/2NJ K1ABC FN42"))
+        self.assertIn("K1ABC", state.callers)
+        self.assertIsNone(wsjtx_queue.candidate_from_decode("W1AW", self.decode("CQ K1ABC FN42"), "*"))
+
     def state(self, profile="log-or-73"):
         return wsjtx_queue.QueueState("AK6IM", "CM87um", 180, 300, 2600, 10, 80, 120, profile, 600)
 
@@ -345,6 +373,8 @@ class QueueCoreTests(unittest.TestCase):
                     str(path),
                     "--call",
                     "ak6im",
+                    "--call-match",
+                    "ak6im*",
                     "--grid",
                     "cm87um",
                     "--profile",
@@ -361,6 +391,7 @@ class QueueCoreTests(unittest.TestCase):
             wsjtx_queue.validate_args(parser, args)
 
             wsjtx_queue.write_config(args, path)
+            self.assertEqual(wsjtx_queue.load_config_defaults(path, explicit=True)["call_match"], "AK6IM*")
             defaults = wsjtx_queue.load_config_defaults(path, explicit=True)
 
         self.assertEqual("AK6IM", defaults["call"])

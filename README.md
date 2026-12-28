@@ -62,6 +62,14 @@ By default the queue tries to bind UDP port `2237` first, then `2238`. This
 covers the common cases where WSJT-X sends directly to the queue, or GridTracker
 is already using `2237` and forwarding packets to `2238`.
 
+Both interfaces match the full destination by default. With `--call W1AW/6`,
+calls to `W1AW/2NJ` or plain `W1AW` stay out of your queue. To broaden the
+filter while keeping your station identity, use `--call W1AW/6 --call-match 'W1AW/*'`
+or set `call_match = W1AW/*` under `[station]`. Clear the pattern for exact matching.
+Quote patterns in the shell. A star matches zero or more characters and a
+question mark matches one. For example, `W1AW?` matches one extra character,
+while `W1AW*` includes the bare call and any longer calls starting with W1AW.
+
 For a special event callsign:
 
 ```sh
@@ -512,6 +520,7 @@ after a callsign. Inline comments beginning with `#` are ignored.
 
 Matching rules:
 
+- Wildcards match the full callsign. `W1AW/?` matches `W1AW/6` but excludes `W1AW/2NJ`.
 - `W1AW` matches `W1AW`, `W1AW/6`, and similar portable forms.
 - `K6C/7` matches `K6C/7` specifically.
 

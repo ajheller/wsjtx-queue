@@ -417,6 +417,7 @@ def make_state(args: argparse.Namespace) -> core.QueueState:
         args.wanted_boost,
         args.activation_boost,
         args.activation_tags,
+        call_match=args.call_match,
     )
     state.set_control_enabled(args.control)
     return state
