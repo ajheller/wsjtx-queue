@@ -19,6 +19,7 @@ try:
     from rich.text import Text
     from textual.app import App, ComposeResult
     from textual.binding import Binding
+    from textual.coordinate import Coordinate
     from textual.containers import Vertical
     from textual.widgets import DataTable, Footer, Header, Static
 except ModuleNotFoundError as exc:  # pragma: no cover - exercised by users without the optional dependency.
@@ -34,6 +35,29 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised by users with
 
 
 class StationTable(DataTable):
+    current_view = None
+
+    def begin_rows(self, view: str) -> None:
+        # Clearing the table resets the viewport, even if the cursor is restored.
+        if self.current_view != view:
+            self.clear(columns=True)
+            self.current_view = view
+        self.next_row = 0
+
+    def write_row(self, *cells) -> None:
+        index = self.next_row
+        self.next_row += 1
+        if index == self.row_count:
+            self.add_row(*cells)
+            return
+        for col, (old, new) in enumerate(zip(self.get_row_at(index), cells)):
+            if old != new:
+                self.update_cell_at(Coordinate(index, col), new, update_width=self.ordered_columns[col].auto_width)
+
+    def finish_rows(self) -> None:
+        while self.row_count > self.next_row:
+            self.remove_row(self.ordered_rows[-1].key)
+
     def on_click(self, event):
         row = event.style.meta.get("row", -1)
         if event.button == 1 and row >= 0 and not event.style.meta.get("out_of_bounds"):
@@ -263,10 +287,10 @@ class QueueTextualApp(App):
         )
 
     def render_table(self, now: float) -> None:
-        table = self.query_one(DataTable)
+        table = self.query_one(StationTable)
         self.station_rows = []
         self.displayed_station = None
-        table.clear(columns=True)
+        table.begin_rows(self.view)
 
         if self.view == "worked":
             self.render_worked_table(table, now)
@@ -279,6 +303,8 @@ class QueueTextualApp(App):
             self.render_station_table(table, now, "Callers and CQs", rows, "mixed")
         else:
             self.render_station_table(table, now, "Callers", self.state.ranked(self.profile), "caller")
+
+        table.finish_rows()
 
     def mixed_rows(self) -> list[MixedStationRow]:
         rows: list[MixedStationRow] = [("Call", score, caller) for score, caller in self.state.ranked(self.profile)]
@@ -350,24 +376,25 @@ class QueueTextualApp(App):
 
     def render_station_table(
         self,
-        table: DataTable,
+        table: StationTable,
         now: float,
         title: str,
         rows: list[tuple[float, core.Caller | core.CqStation]] | list[MixedStationRow],
         row_kind: str,
     ) -> None:
-        table.add_column("#", width=3)
-        table.add_column("Kind", width=5)
-        table.add_column("Score", width=7)
-        table.add_column("Call", width=12)
-        table.add_column("Grid", width=6)
-        table.add_column("km", width=6)
-        table.add_column("SNR", width=4)
-        table.add_column("DT", width=5)
-        table.add_column("Hz", width=5)
-        table.add_column("Heard", width=5)
-        table.add_column("Age", width=5)
-        table.add_column(title)
+        if not table.columns:
+            table.add_column("#", width=3)
+            table.add_column("Kind", width=5)
+            table.add_column("Score", width=7)
+            table.add_column("Call", width=12)
+            table.add_column("Grid", width=6)
+            table.add_column("km", width=6)
+            table.add_column("SNR", width=4)
+            table.add_column("DT", width=5)
+            table.add_column("Hz", width=5)
+            table.add_column("Heard", width=5)
+            table.add_column("Age", width=5)
+            table.add_column(title)
         if row_kind == "caller":
             selected = self.state.sync_caller_selection(rows)  # type: ignore[arg-type]
         elif row_kind == "cq":
@@ -391,7 +418,7 @@ class QueueTextualApp(App):
                 call_style = "bold yellow"
             elif self.state.is_worked(station.call):
                 call_style = "dim cyan"
-            table.add_row(
+            table.write_row(
                 str(idx),
                 kind,
                 f"{score:.1f}",
@@ -405,18 +432,20 @@ class QueueTextualApp(App):
                 f"{age:.0f}",
                 station.message,
             )
-        if selected is not None:
+        if selected is not None and selected != table.cursor_row:
             table.move_cursor(row=selected, column=0, animate=False)
 
-    def render_worked_table(self, table: DataTable, now: float) -> None:
-        table.add_columns("#", "Call", "Count", "Age")
+    def render_worked_table(self, table: StationTable, now: float) -> None:
+        if not table.columns:
+            table.add_columns("#", "Call", "Count", "Age")
         for idx, worked in enumerate(self.state.ranked_worked(), start=1):
-            table.add_row(
+            table.write_row(
                 str(idx), Text(worked.call, style="bold cyan"), str(worked.count), f"{now - worked.worked_at:.0f}"
             )
 
-    def render_tx_table(self, table: DataTable) -> None:
-        table.add_columns("#", "Score", "TX Hz", "Clear", "Edge", "Target", "Why")
+    def render_tx_table(self, table: StationTable) -> None:
+        if not table.columns:
+            table.add_columns("#", "Score", "TX Hz", "Clear", "Edge", "Target", "Why")
         target_call, target_hz = core.tx_bias_target(self.state, self.profile)
         for idx, candidate in enumerate(self.state.tx_candidates(target_hz, target_call), start=1):
             clear_text = "open" if candidate.clearance is None else str(candidate.clearance)
@@ -429,7 +458,7 @@ class QueueTextualApp(App):
             else:
                 status = "clear" if candidate.clearance >= self.state.tx_guard_hz else "tight"
                 why = f"{status}; nearest decode {candidate.clearance} Hz"
-            table.add_row(
+            table.write_row(
                 str(idx),
                 f"{candidate.score:.1f}",
                 str(candidate.hz),
